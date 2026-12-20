@@ -557,3 +557,12 @@ test("登录：仅 API Key 不给 Key 直接失败", async () => {
   assert.equal(out.type, "failed")
   assert.match(out.error, /必填/)
 })
+
+test("登录：粘贴 Cookie 方法自己用 password 问 Key，宿主不会再补第三个输入框", async () => {
+  const made = await teleai({}, {})
+  const method = made.auth.methods.find((m) => String(m.label).includes("paste cookie"))
+  assert.ok(method, "粘贴 Cookie 的登录方式要存在")
+  assert.deepEqual(method.prompts.map((p) => p.key), ["apiKey", "cookie"])
+  assert.equal(method.prompts.find((p) => p.key === "apiKey").type, "password")
+  assert.equal(typeof method.authorize, "function")
+})

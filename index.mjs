@@ -680,7 +680,7 @@ export default async function TeleaiMaasPlugin(input = {}, options = {}) {
           prompts: [
             {
               key: "apiKey",
-              type: "text",
+              type: "password",
               message: "API key (optional — fetched with the cookie)",
               placeholder: "sk-…",
             },
