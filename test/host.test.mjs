@@ -562,7 +562,89 @@ test("登录：粘贴 Cookie 方法自己用 password 问 Key，宿主不会再�
   const made = await teleai({}, {})
   const method = made.auth.methods.find((m) => String(m.label).includes("paste cookie"))
   assert.ok(method, "粘贴 Cookie 的登录方式要存在")
-  assert.deepEqual(method.prompts.map((p) => p.key), ["apiKey", "cookie"])
+  assert.deepEqual(method.prompts.map((p) => p.key), ["network", "apiKey", "cookie"])
   assert.equal(method.prompts.find((p) => p.key === "apiKey").type, "password")
   assert.equal(typeof method.authorize, "function")
+})
+
+test("登录：仅 API Key 选直连会保存网络，校验和后续对话请求都绕过代理", async () => {
+  clearConfigFile()
+  const seen = []
+  const made = await teleai({}, {
+    fetch: async (url, init) => {
+      seen.push({ url: String(url), init })
+      return new Response("{}", { status: 200 })
+    },
+  })
+  const method = made.auth.methods.find((m) => String(m.label).startsWith("API key only"))
+  const out = await method.authorize({ apiKey: KEY, network: "direct" })
+  assert.equal(out.type, "success")
+  assert.equal(out.metadata.network, "direct")
+  assert.equal(accountOf(KEY).network, "direct")
+  assert.equal(seen[0].init.proxy, "", "登录校验要直连")
+
+  const loader = await made.auth.loader(async () => ({ type: "api", key: KEY }))
+  await loader.fetch("https://example.invalid/chat/completions", chatInit("xing4.1-preview"))
+  assert.equal(seen.at(-1).init.proxy, "", "后续对话请求也要直连")
+  clearConfigFile()
+})
+
+test("loader：旧账号没有 network 时保持 Magpie 代理，不写 proxy 字段", async () => {
+  clearConfigFile()
+  seedAccount({ consoleApiKey: KEY })
+  const seen = []
+  const made = await teleai({}, {
+    fetch: async (url, init) => {
+      seen.push({ url: String(url), init })
+      return ok()
+    },
+  })
+  const loader = await made.auth.loader(async () => ({ type: "api", key: KEY }))
+  await loader.fetch("https://example.invalid/chat/completions", chatInit("xing4.1-preview"))
+  assert.equal("proxy" in seen[0].init, false)
+  clearConfigFile()
+})
+
+test("loader：直连账号的生成请求也绕过代理", async () => {
+  clearConfigFile()
+  seedAccount({ consoleAppId: "app-test", network: "direct" })
+  let seen = null
+  const fake = async (u, m) => {
+    seen = m
+    return new Response(
+      JSON.stringify({ code: "10000", flag: 1, data: { status: 2, task_result: { out_image: ["/aipaas/lm/v1/f/a.png"] } } }),
+      { headers: { "content-type": "application/json" } },
+    )
+  }
+  const made = await teleai({}, { fetch: fake })
+  const loader = await made.auth.loader(async () => ({ type: "api", key: KEY }))
+  const res = await loader.fetch("https://api-maas.teleai.com.cn/v1/images/generations", {
+    method: "POST",
+    body: JSON.stringify({ model: "Xing-Image2.0", prompt: "猫", response_format: "url" }),
+  })
+  assert.equal(res.status, 200)
+  assert.equal(seen.proxy, "")
+  clearConfigFile()
+})
+
+test("usage：直连账号查控制台额度也绕过代理", async () => {
+  clearConfigFile()
+  seedAccount({ consoleCookie: "operToken=x", consoleSignedIn: true, network: "direct" })
+  const seen = []
+  const made = await teleai({}, {
+    fetch: async (url, init) => {
+      seen.push(init)
+      return new Response(
+        JSON.stringify({
+          code: 200,
+          data: { list: [{ websiteProdName: "Xing4.1-Preview", yuLiangList: [{ isFree: true, balanceInit: 10, balanceValue: 9, unitName: "百万Tokens" }] }] },
+        }),
+        { status: 200 },
+      )
+    },
+  })
+  await made.auth.usage(async () => ({ type: "api", key: KEY }))
+  assert.equal(seen.length, 3)
+  assert.ok(seen.every((init) => init.proxy === ""), "三个额度目录都要直连")
+  clearConfigFile()
 })

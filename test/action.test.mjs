@@ -174,6 +174,29 @@ test("action：补登成功时写入 Cookie 与登录标记", async () => {
   reset()
 })
 
+test("action：账号选直连时补登浏览器和额度请求都直连", async () => {
+  reset()
+  writeAccountConfig(KEY, { consoleApiKey: KEY, network: "direct" })
+  let launch = null
+  const seen = []
+  const made = await teleai(host(true), {
+    browserSignIn: async (options) => {
+      launch = options
+      return { cookie: "operToken=direct" }
+    },
+    fetch: async (url, init) => {
+      seen.push(init)
+      return okJson(quotaPage([{ name: "Xing4.1-Preview", init: 10, value: 9 }]))
+    },
+  })
+  const out = await made.auth.action(async () => ({ type: "api", key: KEY }), "teleai-maas", { id: "console-signin" })
+  assert.match(out.message, /已补上控制台登录/)
+  assert.equal(launch.proxy, "direct")
+  assert.equal(typeof launch.fetch, "function")
+  assert.ok(seen.every((init) => init.proxy === ""))
+  reset()
+})
+
 // ---------- 多账号隔离 ----------
 
 test("action：补登只写被点那个账号，别的账号不受影响", async () => {

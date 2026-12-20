@@ -95,11 +95,24 @@ test("auth.options：五个开关都声明了，且与读取端的默认值一�
   }
 })
 
+test("登录方式：三种方式第一步都先选直连或走代理", async () => {
+  const made = await teleai({}, {})
+  assert.equal(made.auth.methods.length, 3)
+  for (const method of made.auth.methods) {
+    const first = method.prompts[0]
+    assert.equal(first.key, "network")
+    assert.equal(first.type, "select")
+    assert.deepEqual(first.options.map((o) => o.value), ["direct", "proxy"])
+  }
+})
+
 test("browserProxy：登录提示里问代理，空值合法，写错的地址本地拒掉", async () => {
   const made = await teleai({}, {})
   const method = made.auth.methods.find((m) => m.id === "console")
   const prompt = method.prompts.find((p) => p.key === "proxy")
   assert.ok(prompt, "浏览器登录应当问一次代理")
+  assert.equal(prompt.condition({ network: "direct" }), false, "直连时不再问浏览器代理")
+  assert.equal(prompt.condition({ network: "proxy" }), true)
   assert.equal(prompt.validate(""), undefined, "留空 = 跟随系统，要合法")
   assert.equal(prompt.validate("direct"), undefined)
   assert.equal(prompt.validate("http://127.0.0.1:7890"), undefined)
@@ -107,6 +120,54 @@ test("browserProxy：登录提示里问代理，空值合法，写错的地址�
   assert.match(prompt.validate("garbage"), /http:\/\/host:port/)
   assert.match(prompt.validate("socks4://127.0.0.1:1080"), /只支持 http/)
   assert.match(prompt.validate("http://127.0.0.1"), /没有端口/)
+})
+
+test("粘贴 Cookie 登录：选直连时控制台和上游探测都绕过代理", async () => {
+  clearAll()
+  const seen = []
+  const fake = consoleFetch()
+  const made = await teleai({}, {
+    fetch: async (url, init) => {
+      seen.push({ url: String(url), init })
+      return fake(url, init)
+    },
+  })
+  const method = made.auth.methods.find((m) => String(m.label).includes("paste cookie"))
+  const out = await method.authorize({ network: "direct", cookie: COOKIE, apiKey: KEY })
+  assert.equal(out.type, "success")
+  assert.equal(out.metadata.network, "direct")
+  assert.equal(accountConfig(KEY).network, "direct")
+  assert.ok(seen.length > 0)
+  assert.ok(seen.every((x) => x.init.proxy === ""), "直连时每个请求都要显式绕过代理")
+  clearAll()
+})
+
+test("浏览器登录：选直连时浏览器窗口和插件请求都绕过代理", async () => {
+  clearAll()
+  let launch = null
+  const seen = []
+  const fake = consoleFetch({ apps: [{ apiKey: KEY, appName: "magpie", appId: APP_ID }] })
+  const made = await teleai({}, {
+    fetch: async (url, init) => {
+      seen.push({ url: String(url), init })
+      return fake(url, init)
+    },
+    browserSignIn: async (options) => {
+      launch = options
+      return { cookie: COOKIE }
+    },
+  })
+  const method = made.auth.methods.find((m) => m.id === "console")
+  const flow = method.authorize({ network: "direct", proxy: "http://should-not-be-used:1" })
+  const out = await flow.callback()
+  assert.equal(out.type, "success")
+  assert.equal(out.metadata.network, "direct")
+  assert.equal(launch.proxy, "direct", "直连时浏览器也要加 --no-proxy-server")
+  assert.equal(typeof launch.fetch, "function")
+  await launch.fetch("https://console.teleai.com.cn/probe", { method: "GET" })
+  assert.equal(seen.at(-1).init.proxy, "", "登录过程中的插件请求也要直连")
+  assert.equal(accountConfig(KEY).network, "direct")
+  clearAll()
 })
 
 test("syncAppId 开：appId 跟着生效的那把 Key 走，不是列表第一个", async () => {

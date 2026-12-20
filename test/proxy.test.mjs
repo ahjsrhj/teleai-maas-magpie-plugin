@@ -3,7 +3,16 @@
 import assert from "node:assert/strict"
 import { test } from "node:test"
 
-import { maskProxy, normalizeProxy, proxyArgs, proxyLabel, proxyProblem } from "../lib/proxy.mjs"
+import {
+  maskProxy,
+  networkLabel,
+  normalizeNetwork,
+  normalizeProxy,
+  proxyArgs,
+  proxyLabel,
+  proxyProblem,
+  withNetwork,
+} from "../lib/proxy.mjs"
 
 // ---------- 归一化 ----------
 
@@ -104,4 +113,31 @@ test("maskProxy：没有用户名密码就原样", () => {
   assert.equal(maskProxy("http://127.0.0.1:7890"), "http://127.0.0.1:7890")
   assert.equal(maskProxy("direct"), "direct")
   assert.equal(maskProxy(""), "")
+})
+
+test("normalizeNetwork：直连与走代理，缺省沿用走代理", () => {
+  assert.equal(normalizeNetwork("direct"), "direct")
+  assert.equal(normalizeNetwork("直连"), "direct")
+  assert.equal(normalizeNetwork("proxy"), "proxy")
+  assert.equal(normalizeNetwork("走代理"), "proxy")
+  assert.equal(normalizeNetwork(""), "proxy")
+  assert.equal(normalizeNetwork(undefined), "proxy")
+})
+
+test("networkLabel：两种网络都有人话", () => {
+  assert.equal(networkLabel("direct"), "直连（不走代理）")
+  assert.match(networkLabel("proxy"), /走代理/)
+})
+
+test("withNetwork：直连显式绕过代理，走代理保持 Magpie 原有行为", async () => {
+  const seen = []
+  const fake = async (url, init) => {
+    seen.push({ url, init })
+    return new Response("{}")
+  }
+  assert.equal(withNetwork("proxy", fake), fake)
+  await withNetwork("direct", fake)("https://example.invalid", { method: "POST", headers: { a: "b" } })
+  assert.equal(seen[0].init.proxy, "")
+  assert.equal(seen[0].init.method, "POST")
+  assert.equal(seen[0].init.headers.a, "b")
 })

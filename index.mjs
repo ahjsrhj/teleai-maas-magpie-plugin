@@ -48,7 +48,7 @@ import {
 } from "./lib/accounts.mjs"
 import { ICON } from "./lib/icon.mjs"
 import { signInWithBrowser } from "./lib/browser-login.mjs"
-import { normalizeProxy, proxyLabel, proxyProblem } from "./lib/proxy.mjs"
+import { networkLabel, normalizeNetwork, normalizeProxy, proxyLabel, proxyProblem, withNetwork } from "./lib/proxy.mjs"
 import { option as pluginOption, declaredOptions, textOption } from "./lib/options.mjs"
 
 export { PROVIDER }
@@ -134,6 +134,18 @@ function pathOf(url) {
 /** 卡片操作 id：登录控制台取额度（小写字母 / 数字 / _ / -，最长 40） */
 const ACTION_SIGNIN = "console-signin"
 
+function networkPrompt() {
+  return {
+    type: "select",
+    key: "network",
+    message: "先选择网络方式：直连不经过 Magpie 配置的代理，直接访问天翼星辰 MaaS；走代理使用 Magpie 为该供应商/账号配置的代理（没有则使用全局代理）。",
+    options: [
+      { label: "直连", value: "direct", hint: "直接访问 api-maas.teleai.com.cn / console.teleai.com.cn；代理重置连接时选这个" },
+      { label: "走代理", value: "proxy", hint: "使用 Magpie 的全局或供应商/账号代理" },
+    ],
+  }
+}
+
 export default async function TeleaiMaasPlugin(input = {}, options = {}) {
   const opts = options && typeof options === "object" && !Array.isArray(options) ? options : {}
 
@@ -196,6 +208,10 @@ export default async function TeleaiMaasPlugin(input = {}, options = {}) {
     return "now: " + hint + " — blank keeps it, direct = no proxy, or http://127.0.0.1:7890"
   }
 
+  function fetchForNetwork(network) {
+    return withNetwork(network, opts.fetch ?? globalThis.fetch)
+  }
+
   /**
    * 这个账号的控制台额度；没登录过控制台就返回 null。
    *
@@ -205,9 +221,10 @@ export default async function TeleaiMaasPlugin(input = {}, options = {}) {
   async function consoleQuota(fresh = false, getAuth = null) {
     // usage() 传进来的 getAuth 是这个账号的凭证，比 apiKeyNow() 猜更准
     let key = ""
+    let auth = null
     if (typeof getAuth === "function") {
       try {
-        const auth = await getAuth()
+        auth = await getAuth()
         key = String(auth?.key ?? auth?.apiKey ?? "").trim()
       } catch {
         /* 拿不到就退回 apiKeyNow */
@@ -224,10 +241,15 @@ export default async function TeleaiMaasPlugin(input = {}, options = {}) {
     }
     // API key only 登录不该显示控制台数据
     if (!consoleSignedIn(key)) return null
-    const cookie = String(accountConfig(key).consoleCookie ?? "").trim()
+    const cfg = accountConfig(key)
+    const cookie = String(cfg.consoleCookie ?? "").trim()
     if (!cookie) return null
+    const network = normalizeNetwork(cfg.network ?? auth?.metadata?.network)
     try {
-      return await fetchQuota(cookie, fresh ? { ttlMs: 0 } : undefined)
+      return await fetchQuota(cookie, {
+        ...(fresh ? { ttlMs: 0 } : {}),
+        fetch: fetchForNetwork(network),
+      })
     } catch {
       return null
     }
@@ -264,9 +286,8 @@ export default async function TeleaiMaasPlugin(input = {}, options = {}) {
   }
 
   /** 拿这把 Key 问一次上游 /v1/models：控制台删过的旧 Key 会是 401，不能只信长度 */
-  async function probeKey(key) {
+  async function probeKey(key, doFetch = opts.fetch ?? globalThis.fetch) {
     if (!key) return false
-    const doFetch = opts.fetch ?? globalThis.fetch
     try {
       const res = await doFetch(BASE_URL + "/models", {
         headers: { authorization: "Bearer " + key },
@@ -300,7 +321,7 @@ export default async function TeleaiMaasPlugin(input = {}, options = {}) {
    * 拿一段 Cookie 去真问一次控制台：能查到资源包才算这段 Cookie 有效，顺手把 Key 补齐。
    * 两种登录入口（浏览器 / 手动粘贴）共用这一段，行为才一致。
    */
-  async function adoptCookie(raw, givenKey) {
+  async function adoptCookie(raw, givenKey, network = "proxy") {
     const cookie = tidyCookie(raw)
     if (!cookie) {
       throw new Error("没收到 Cookie：从浏览器开发者工具里复制 console.teleai.com.cn 请求的整段 Cookie 请求头再贴进来。")
@@ -309,7 +330,8 @@ export default async function TeleaiMaasPlugin(input = {}, options = {}) {
       throw new Error("这段 Cookie 里没有 operToken。控制台真正认的就它一个（实测：只有 operToken=… 也查得到额度和 Key），从 console.teleai.com.cn 的请求头里把它复制进来就行。")
     }
     // 探测用一次性目录，避免旧的缓存把「校验失败」盖成「成功」
-    const doFetch = opts.fetch ?? globalThis.fetch
+    const net = normalizeNetwork(network)
+    const doFetch = fetchForNetwork(net)
     let live
     try {
       live = await fetchQuota(cookie, { ttlMs: 0, dir: join(tmpdir(), "teleai-probe-" + Date.now()), fetch: doFetch })
@@ -346,7 +368,7 @@ export default async function TeleaiMaasPlugin(input = {}, options = {}) {
       [saved, "saved"],
     ]) {
       if (!cand || cand === key) continue
-      if (await probeKey(cand)) {
+      if (await probeKey(cand, doFetch)) {
         key = cand
         source = how
         break
@@ -385,6 +407,7 @@ export default async function TeleaiMaasPlugin(input = {}, options = {}) {
       consoleApiKey: key,
       consoleSignedIn: true, // 这次真的登录了控制台
       keyHint: keyHint(key),
+      network: net,
     }
     if (owner) {
       patch.consoleApp = owner.appName
@@ -401,15 +424,17 @@ export default async function TeleaiMaasPlugin(input = {}, options = {}) {
       keySource: source,
       usedSavedKey: source === "saved",
       createdApp,
+      network: net,
     }
   }
 
   /** 方式二：开专用浏览器登控制台，Cookie 管额度，登录完顺手把这个账号在控制台里的 API Key 领回来 */
   function browserSignIn(inputs = {}) {
     const typedKey = typeof inputs.apiKey === "string" ? inputs.apiKey.trim() : ""
+    const network = normalizeNetwork(inputs.network)
     // 代理：这次回答的 > 供应商选项里的默认值 > 跟随系统
     const answered = Object.hasOwn(inputs, "proxy") ? normalizeProxy(inputs.proxy) : null
-    const chosen = answered !== null ? answered : browserProxyDefault()
+    const chosen = network === "direct" ? "direct" : answered !== null ? answered : browserProxyDefault()
     return {
       url: "",
       opened: true,
@@ -417,33 +442,40 @@ export default async function TeleaiMaasPlugin(input = {}, options = {}) {
       instructions:
         "A private browser window opens on the TeleAI console. Sign in there: the plugin reads the cookie for real resource-pack quotas and fetches this account's existing API key. No password is read.\n" +
         "Network: " +
-        proxyLabel(chosen),
+        networkLabel(network) +
+        (network === "direct" ? "" : " · browser: " + proxyLabel(chosen)),
       async callback(_code, { signal } = {}) {
         const trail = []
         try {
+          const doFetch = fetchForNetwork(network)
           const launch = typeof opts.browserSignIn === "function" ? opts.browserSignIn : signInWithBrowser
           const { cookie } = await launch({
             signal,
             keepProfile: switchOn("keepProfile", true),
             proxy: chosen,
+            fetch: doFetch,
             log: (m) => {
               trail.push(m)
               console.error("[teleai-maas] " + m)
             },
           })
           // 这次回答过代理问题就记下来，下次开窗不用再填
-          if (answered !== null) writeConfig({ browserProxy: answered })
-          const adopted = await adoptCookie(cookie, typedKey)
+          if (network !== "direct" && answered !== null) writeConfig({ browserProxy: answered })
+          const adopted = await adoptCookie(cookie, typedKey, network)
           return {
             type: "success",
             access: adopted.key,
             key: adopted.key,
             apiKey: adopted.key,
             source: "browser",
+            metadata: { network },
             message:
               (adopted.usedSavedKey
                 ? "登录成功，Key 用的是你填的 / 原来那个，"
                 : "登录成功，已领回应用「" + (adopted.found?.appName || "") + "」的 API Key，") +
+              "\n网络：" +
+              networkLabel(network) +
+              "\n" +
               "资源包余量：\n" +
               quotaLines(adopted.models),
           }
@@ -459,17 +491,22 @@ export default async function TeleaiMaasPlugin(input = {}, options = {}) {
   /** 方式三：手动贴 Cookie（浏览器起不来、或者想用别的浏览器时用），Key 同样可以留空自动领 */
   async function cookieSignIn(inputs = {}) {
     try {
-      const adopted = await adoptCookie(inputs.cookie, inputs.apiKey)
+      const network = normalizeNetwork(inputs?.network)
+      const adopted = await adoptCookie(inputs.cookie, inputs.apiKey, network)
       return {
         type: "success",
         access: adopted.key,
         key: adopted.key,
         apiKey: adopted.key,
         source: "cookie",
+        metadata: { network },
         message:
           (adopted.usedSavedKey
             ? "Cookie 有效，Key 用的是你填的 / 原来那个，"
             : "Cookie 有效，已领回应用「" + (adopted.found?.appName || "") + "」的 API Key，") +
+          "\n网络：" +
+          networkLabel(network) +
+          "\n" +
           "资源包余量：\n" +
           quotaLines(adopted.models),
       }
@@ -502,10 +539,12 @@ export default async function TeleaiMaasPlugin(input = {}, options = {}) {
     const key = String(inputs?.apiKey ?? "").trim()
     if (!key) return { type: "failed", error: "API Key 必填。" }
     const appId = String(inputs?.appId ?? "").trim()
+    const network = normalizeNetwork(inputs?.network)
+    const doFetch = fetchForNetwork(network)
 
     let ok = false
     try {
-      ok = await probeKey(key)
+      ok = await probeKey(key, doFetch)
     } catch {
       ok = false
     }
@@ -524,6 +563,7 @@ export default async function TeleaiMaasPlugin(input = {}, options = {}) {
       consoleApiKey: key,
       consoleSignedIn: false,
       keyHint: keyHint(key),
+      network,
     }
     if (appId) patch.consoleAppId = appId
     writeAccountConfig(key, patch)
@@ -534,9 +574,13 @@ export default async function TeleaiMaasPlugin(input = {}, options = {}) {
       key,
       apiKey: key,
       source: "api",
-      message: appId
-        ? "API Key 已保存，应用 ID 也记下了——对话、图片、视频、视觉、OCR 全部可用。"
-        : "API Key 已保存。只填 Key 时能用的只有对话模型；图片 / 视频 / 视觉 / OCR 还需要应用 ID，到控制台「应用及API Key」复制后补进来即可。",
+      metadata: { network },
+      message:
+        (appId
+          ? "API Key 已保存，应用 ID 也记下了——对话、图片、视频、视觉、OCR 全部可用。"
+          : "API Key 已保存。只填 Key 时能用的只有对话模型；图片 / 视频 / 视觉 / OCR 还需要应用 ID，到控制台「应用及API Key」复制后补进来即可。") +
+        "\n网络：" +
+        networkLabel(network),
     }
   }
 
@@ -643,6 +687,7 @@ export default async function TeleaiMaasPlugin(input = {}, options = {}) {
           type: "api",
           label: "API key only (no quota view)",
           prompts: [
+            networkPrompt(),
             {
               type: "password",
               key: "apiKey",
@@ -664,11 +709,13 @@ export default async function TeleaiMaasPlugin(input = {}, options = {}) {
           id: "console",
           label: "API key + console sign-in (quota + key)",
           prompts: [
+            networkPrompt(),
             {
               key: "proxy",
               type: "text",
               message: "Proxy for the browser window (blank = system proxy, direct = none, or http://host:port)",
               placeholder: proxyPlaceholder(),
+              condition: (inputs) => normalizeNetwork(inputs?.network) !== "direct",
               validate: (v) => proxyProblem(normalizeProxy(v)) || undefined,
             },
           ],
@@ -678,6 +725,7 @@ export default async function TeleaiMaasPlugin(input = {}, options = {}) {
           type: "api",
           label: "API key + paste cookie (quota only path)",
           prompts: [
+            networkPrompt(),
             {
               key: "apiKey",
               type: "password",
@@ -716,13 +764,15 @@ export default async function TeleaiMaasPlugin(input = {}, options = {}) {
             const body = typeof init?.body === "string" ? init.body : ""
             const method = String(init?.method || "GET").toUpperCase()
             const path = pathOf(url)
-            const doFetch = opts.fetch ?? globalThis.fetch
+            const cfg = accountConfig(key)
+            const network = normalizeNetwork(cfg.network ?? auth?.metadata?.network)
+            const doFetch = fetchForNetwork(network)
 
             // 图像 / 视频走电信自有协议，由 lib/generate.mjs 翻译。
             // 它们的免费包按「秒」「张」计量（控制台 MultiGeneration 目录），没有 token 口径，
             // 所以下面的额度闸（token 求和）只管对话模型——提前拦会拿聊天余量误伤画图/出片。
             if (/\/images\/generations\/?$/.test(path)) {
-              return withSignIn(await generateImage(body, { key, appId: accountConfig(key).consoleAppId, doFetch }))
+              return withSignIn(await generateImage(body, { key, appId: cfg.consoleAppId, doFetch }))
             }
             if (/\/images\/edits\/?$/.test(path)) {
               return json(400, {
@@ -742,7 +792,7 @@ export default async function TeleaiMaasPlugin(input = {}, options = {}) {
             // —— 以下为 Chat Completions 转发 ——
             const asked = body ? modelOfBody(body) : ""
             const lowerAsked = String(asked || "").toLowerCase()
-            const appId = accountConfig(key).consoleAppId
+            const appId = cfg.consoleAppId
 
             // —— 视觉理解 / 文档解析：宿主按 chat 形状发来，这里按模型名分流 ——
             const isVision = lowerAsked === "xing-vl2.0" || lowerAsked === "xing_vl2.0" || asked === "TeleAI/TeleMM"
@@ -786,7 +836,7 @@ export default async function TeleaiMaasPlugin(input = {}, options = {}) {
             }
 
             const next = body ? rewriteBody(asked, body) : init?.body
-            const res = await globalThis.fetch(url, { ...init, body: next, headers: signedHeaders(key, init?.headers) })
+            const res = await doFetch(url, { ...init, body: next, headers: signedHeaders(key, init?.headers) })
             if (res.status === 401) return expiredResponse(res)
             return res
           },
@@ -840,6 +890,8 @@ export default async function TeleaiMaasPlugin(input = {}, options = {}) {
         const auth = await getAuth().catch(() => null)
         const key = String(auth?.key ?? auth?.apiKey ?? "").trim()
         if (!key) return { message: "这个账号没有 API Key，补不了控制台登录。" }
+        const network = normalizeNetwork(accountConfig(key).network ?? auth?.metadata?.network)
+        const doFetch = fetchForNetwork(network)
 
         const trail = []
         let cookie = ""
@@ -849,7 +901,8 @@ export default async function TeleaiMaasPlugin(input = {}, options = {}) {
           const out = await launch({
             signal,
             keepProfile: switchOn("keepProfile", true),
-            proxy: browserProxyDefault(),
+            proxy: network === "direct" ? "direct" : browserProxyDefault(),
+            fetch: doFetch,
             log: (m) => {
               trail.push(m)
               console.error("[teleai-maas] " + m)
@@ -868,7 +921,7 @@ export default async function TeleaiMaasPlugin(input = {}, options = {}) {
           live = await fetchQuota(cookie, {
             ttlMs: 0,
             dir: join(tmpdir(), "teleai-action-" + Date.now()),
-            fetch: opts.fetch,
+            fetch: doFetch,
           })
         } catch (e) {
           return { message: "登录了，但控制台额度查不到：" + (e && e.message ? e.message : String(e)) }
